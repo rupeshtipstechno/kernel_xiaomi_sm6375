@@ -6,6 +6,13 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
+      - name: Maximize Runner RAM (Add 8GB Swap)
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
@@ -24,22 +31,51 @@ jobs:
       - name: Integrate KernelSU-Next & SUSFS 5.4
         run: |
           rm -rf KernelSU KernelSU-Next drivers/kernelsu
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next-susfs
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev_susfs/kernel/setup.sh" | bash -s dev_susfs || \
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
           git clone https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-5.4 ../susfs4ksu
           cp ../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-5.4.patch .
           cp -r ../susfs4ksu/kernel_patches/fs/* fs/
           cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
           KSU_DIR=$( [ -d "KernelSU-Next" ] && echo "KernelSU-Next" || echo "KernelSU" )
+          if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
+            cp ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch "$KSU_DIR/"
+            (cd "$KSU_DIR" && patch -p1 --forward < 10_enable_susfs_for_ksu.patch || true)
+          fi
           sed -i 's/^#ifdef CONFIG_KPROBES/#if defined(CONFIG_KPROBES) \&\& 0/g' $(find "$KSU_DIR" -name "*.c" -o -name "*.h")
           patch -p1 --forward < 50_add_susfs_in_kernel-5.4.patch || true
 
-      - name: Enable SUSFS & Electrabyte Branding
+      - name: Fix 5.4.302 SUSFS Rejects & Enable Branding
         run: |
+          python3 - << 'PY'
+          # 1. Ensure include/linux/mount.h has susfs_mnt_id_backup inside struct vfsmount
+          with open("include/linux/mount.h", "r") as f:
+              mh = f.read()
+          if "susfs_mnt_id_backup" not in mh and "int mnt_flags;" in mh:
+              mh = mh.replace("int mnt_flags;", "int mnt_flags;\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tu64 susfs_mnt_id_backup;\n#endif", 1)
+              with open("include/linux/mount.h", "w") as f:
+                  f.write(mh)
+
+          # 2. Ensure kernel/sys.c spoofs uname when CONFIG_KSU_SUSFS_SPOOF_UNAME is enabled
+          with open("kernel/sys.c", "r") as f:
+              sc = f.read()
+          if "susfs_spoof_uname" not in sc and "override_release(" in sc:
+              sc = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n#include <linux/susfs.h>\n#endif\n" + sc
+              target = "if (copy_to_user(name, &tmp, sizeof(tmp)))"
+              hook = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif\n\t" + target
+              sc = sc.replace(target, hook, 1)
+              with open("kernel/sys.c", "w") as f:
+                  f.write(sc)
+          PY
+
           DEFCONFIG_PATH=$(find arch/arm64/configs -name "*veux*defconfig" | head -n 1)
           echo "-Electrabyte" > localversion
           sed -i '/CONFIG_LOCALVERSION=/d' "$DEFCONFIG_PATH"
           cat << 'EOF' >> "$DEFCONFIG_PATH"
           CONFIG_LOCALVERSION="-Electrabyte"
+          CONFIG_LTO_NONE=y
+          CONFIG_LTO_CLANG_THIN=n
+          CONFIG_LTO_CLANG_FULL=n
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
           CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
@@ -63,6 +99,8 @@ jobs:
           export KBUILD_BUILD_HOST="ItsRupesh"
           DEFCONFIG=$(find arch/arm64/configs -name "*veux*defconfig" | sed 's|arch/arm64/configs/||' | head -n 1)
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          ./scripts/config --file out/.config -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image.gz-dtb
 
       - name: Package AnyKernel3
