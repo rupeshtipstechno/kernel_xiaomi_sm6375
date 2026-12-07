@@ -6,13 +6,6 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - name: Maximize Runner RAM (Add 8GB Swap)
-        run: |
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
@@ -62,4 +55,57 @@ jobs:
               target = "if (copy_to_user(name, &tmp, sizeof(tmp)))"
               hook = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif\n\t" + target
               sc = sc.replace(target, hook, 1)
-              with open("kernel/sys.c",
+              with open("kernel/sys.c", "w") as f:
+                  f.write(sc)
+          PY
+
+          DEFCONFIG_PATH=$(find arch/arm64/configs -name "*veux*defconfig" | head -n 1)
+          echo "-Electrabyte" > localversion
+          sed -i '/CONFIG_LOCALVERSION=/d' "$DEFCONFIG_PATH"
+          cat << 'EOF' >> "$DEFCONFIG_PATH"
+          CONFIG_LOCALVERSION="-Electrabyte"
+          CONFIG_LTO_NONE=y
+          CONFIG_LTO_CLANG_THIN=n
+          CONFIG_LTO_CLANG_FULL=n
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+          EOF
+
+      - name: Compile Kernel
+        run: |
+          export PATH="$PWD/clang/bin:$PATH"
+          export KBUILD_BUILD_USER="Electrabyte"
+          export KBUILD_BUILD_HOST="ItsRupesh"
+          DEFCONFIG=$(find arch/arm64/configs -name "*veux*defconfig" | sed 's|arch/arm64/configs/||' | head -n 1)
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
+          ./scripts/config --file out/.config -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image.gz dtbs
+
+      - name: Package AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git -b master ak3
+          cp out/arch/arm64/boot/Image.gz ak3/
+          find out/arch/arm64/boot/dts -name "*.dtb" -exec cat {} + > ak3/dtb || true
+          sed -i 's/kernel.string=.*/kernel.string=Electrabyte Kernel (@ItsRupesh) - SUSFS Edition/g' ak3/anykernel.sh
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
+          sed -i 's|block=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;|block=auto;|g' ak3/anykernel.sh
+          cd ak3 && zip -r9 ../Electrabyte-5.4.302-SUSFS-veux-A17.zip * -x .git README.md
+
+      - name: Upload Flashable Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Electrabyte-5.4.302-SUSFS-veux-A17
+          path: Electrabyte-5.4.302-SUSFS-veux-A17.zip
