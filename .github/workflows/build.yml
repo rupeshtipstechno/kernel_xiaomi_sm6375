@@ -23,7 +23,7 @@ jobs:
         run: |
           git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
 
-            - name: Apply SUSFS 5.4 Files and Patch
+      - name: Apply SUSFS 5.4 Files and Patch
         run: |
           cd kernel
           if [ -d ../susfs4ksu/kernel_patches/fs ]; then
@@ -86,7 +86,6 @@ PY
             done
             exit 1
           fi
-
 
       - name: Configure and Verify CONFIG_KSU and CONFIG_KSU_SUSFS
         run: |
