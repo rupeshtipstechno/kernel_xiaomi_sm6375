@@ -1,3 +1,28 @@
+name: Build Electrabyte 5.4 VEUX + SUSFS
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev pahole python3 zip zstd clang lld llvm
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          path: kernel
+
+      - name: Clone susfs4ksu
+        run: |
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+
       - name: Apply SUSFS 5.4 Files and Patch
         run: |
           cd kernel
@@ -26,3 +51,59 @@
             done
             exit 1
           fi
+
+      - name: Configure and Verify CONFIG_KSU and CONFIG_KSU_SUSFS
+        run: |
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          if [ -f arch/arm64/configs/veux-perf_defconfig ]; then
+            DEFCONFIG="veux-perf_defconfig"
+          elif [ -f arch/arm64/configs/veux_defconfig ]; then
+            DEFCONFIG="veux_defconfig"
+          else
+            DEFCONFIG=$(ls arch/arm64/configs/*veux* 2>/dev/null | head -n 1 | xargs -r basename)
+            DEFCONFIG="${DEFCONFIG:-veux_defconfig}"
+          fi
+
+          echo "Using defconfig: $DEFCONFIG"
+          make O=out "$DEFCONFIG"
+
+          scripts/config --file out/.config \
+            -e CONFIG_KSU \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_KSTAT \
+            -e CONFIG_KSU_SUSFS_TRY_UMOUNT \
+            -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            -e CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+
+          make O=out olddefconfig
+
+          grep -E "^(CONFIG_KSU|CONFIG_KSU_SUSFS)=" out/.config || true
+          grep -q "^CONFIG_KSU=y$" out/.config || {
+            echo "FATAL: CONFIG_KSU is not set to =y in out/.config"
+            exit 1
+          }
+          grep -q "^CONFIG_KSU_SUSFS=y$" out/.config || {
+            echo "FATAL: CONFIG_KSU_SUSFS is not set to =y in out/.config"
+            exit 1
+          }
+
+      - name: Compile Kernel Image
+        run: |
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j$(nproc) O=out LLVM=1 Image.gz Image
+
+      - name: Upload Compiled Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: electrabyte-5.4-veux-susfs-image
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/arch/arm64/boot/Image.gz
