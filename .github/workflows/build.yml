@@ -43,38 +43,7 @@ jobs:
           patch -p1 -F 3 --forward < "$PATCH_54" || true
 
           if [ -f fs/open.c.rej ]; then
-            python3 - <<'PY'
-from pathlib import Path
-
-p = Path("fs/open.c")
-text = p.read_text()
-
-sus_block = """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-\t\tstruct filename *fname;
-\t\tint status;
-\t\tint error;
-
-\t\tfname = getname_safe(filename);
-\t\tstatus = susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT);
-\t\tputname_safe(fname);
-\t\tif (status) {
-\t\t\treturn error;
-\t\t}
-#endif
-"""
-
-if "susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT)" not in text:
-    anchor = "#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat"
-    if anchor in text:
-        text = text.replace(anchor, sus_block + anchor, 1)
-        p.write_text(text)
-        Path("fs/open.c.rej").unlink(missing_ok=True)
-        print("Patched fs/open.c faccessat block cleanly")
-    else:
-        print("Anchor not found in fs/open.c; keeping fs/open.c.rej")
-else:
-    Path("fs/open.c.rej").unlink(missing_ok=True)
-PY
+            python3 -c 'from pathlib import Path; p = Path("fs/open.c"); t = p.read_text(); blk = "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\t\tstruct filename *fname;\n\t\tint status;\n\t\tint error;\n\n\t\tfname = getname_safe(filename);\n\t\tstatus = susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT);\n\t\tputname_safe(fname);\n\t\tif (status) {\n\t\t\treturn error;\n\t\t}\n#endif\n"; anc = "#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat"; p.write_text(t.replace(anc, blk + anc, 1)) if ("susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT)" not in t and anc in t) else None; Path("fs/open.c.rej").unlink(missing_ok=True)'
           fi
 
           REJ_FILES=$(find . -name "*.rej")
