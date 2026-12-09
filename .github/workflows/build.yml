@@ -23,7 +23,7 @@ jobs:
         run: |
           git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
 
-      - name: Apply SUSFS 5.4 Files and Patch
+            - name: Apply SUSFS 5.4 Files and Patch
         run: |
           cd kernel
           if [ -d ../susfs4ksu/kernel_patches/fs ]; then
@@ -42,15 +42,51 @@ jobs:
           echo "Applying patch: $PATCH_54"
           patch -p1 -F 3 --forward < "$PATCH_54" || true
 
+          if [ -f fs/open.c.rej ]; then
+            python3 - <<'PY'
+from pathlib import Path
+
+p = Path("fs/open.c")
+text = p.read_text()
+
+sus_block = """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+\t\tstruct filename *fname;
+\t\tint status;
+\t\tint error;
+
+\t\tfname = getname_safe(filename);
+\t\tstatus = susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT);
+\t\tputname_safe(fname);
+\t\tif (status) {
+\t\t\treturn error;
+\t\t}
+#endif
+"""
+
+if "susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT)" not in text:
+    anchor = "#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat"
+    if anchor in text:
+        text = text.replace(anchor, sus_block + anchor, 1)
+        p.write_text(text)
+        Path("fs/open.c.rej").unlink(missing_ok=True)
+        print("Patched fs/open.c faccessat block cleanly")
+    else:
+        print("Anchor not found in fs/open.c; keeping fs/open.c.rej")
+else:
+    Path("fs/open.c.rej").unlink(missing_ok=True)
+PY
+          fi
+
           REJ_FILES=$(find . -name "*.rej")
           if [ -n "$REJ_FILES" ]; then
-            echo "=== FAILED PATCH HUNKS (.rej) ==="
+            echo "=== REMAINING FAILED PATCH HUNKS (.rej) ==="
             for f in $REJ_FILES; do
               echo "--- $f ---"
               cat "$f"
             done
             exit 1
           fi
+
 
       - name: Configure and Verify CONFIG_KSU and CONFIG_KSU_SUSFS
         run: |
