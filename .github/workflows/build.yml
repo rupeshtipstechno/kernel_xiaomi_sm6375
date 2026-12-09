@@ -46,6 +46,74 @@ jobs:
             python3 -c 'from pathlib import Path; p = Path("fs/open.c"); t = p.read_text(); blk = "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\t\tstruct filename *fname;\n\t\tint status;\n\t\tint error;\n\n\t\tfname = getname_safe(filename);\n\t\tstatus = susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT);\n\t\tputname_safe(fname);\n\t\tif (status) {\n\t\t\treturn error;\n\t\t}\n#endif\n"; anc = "#ifdef CONFIG_KSU\n\t\tksu_handle_faccessat"; p.write_text(t.replace(anc, blk + anc, 1)) if ("susfs_sus_path_by_filename(fname, &error, SYSCALL_FAMILY_ALL_ENOENT)" not in t and anc in t) else None; Path("fs/open.c.rej").unlink(missing_ok=True)'
           fi
 
+          if [ -f fs/proc/base.c.rej ]; then
+            python3 - <<'PY'
+from pathlib import Path
+import re
+
+p = Path("fs/proc/base.c")
+text = p.read_text()
+
+if "CONFIG_KSU_SUSFS_SUS_MAPS" not in text:
+    m = re.search(r"proc_map_files_readdir\s*\([^)]*\)\s*\{", text)
+    if m:
+        start = m.start()
+        end_search = re.search(r"\n\t\tif\s*\(!proc_fill_cache\s*\(", text[start:])
+        if end_search:
+            call_pos = start + end_search.start()
+            # Find start of the if (!proc_fill_cache(...)) statement
+            line_start = text.rfind("\n", 0, call_pos) + 1
+            # Find closing brace of the if (!proc_fill_cache(...)) { ... } block
+            brace_open = text.find("{", call_pos)
+            depth = 0
+            i = brace_open
+            while i < len(text):
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        block_end = text.find("\n", i)
+                        if block_end == -1:
+                            block_end = len(text)
+                        break
+                i += 1
+
+            # Detect pointer variable name used in proc_fill_cache / flex_array_get
+            win = text[start:call_pos]
+            ptr_m = re.findall(r"(\w+)\s*=\s*(?:flex_array_get|xa_load|find_get_entry)\s*\(", win)
+            ptr = ptr_m[-1] if ptr_m else "p"
+
+            pre_block = (
+                f"#ifdef CONFIG_KSU_SUSFS_SUS_MAPS\n"
+                f"\t\t\tif ({ptr}->susfs_action == SUSFS_MAP_FILES_ACTION_REMOVE_WRITE_PERM) {{\n"
+                f"\t\t\t\tif ({ptr}->mode & FMODE_WRITE) {{\n"
+                f"\t\t\t\t\t{ptr}->mode &= ~FMODE_WRITE;\n"
+                f"\t\t\t\t}}\n"
+                f"\t\t\t}} else if ({ptr}->susfs_action == SUSFS_MAP_FILES_ACTION_HIDE_DENTRY) {{\n"
+                f"\t\t\t\tgoto skip_proc_fill_cache;\n"
+                f"\t\t\t}}\n"
+                f"#endif\n"
+            )
+            post_block = (
+                f"\n#ifdef CONFIG_KSU_SUSFS_SUS_MAPS\n"
+                f"skip_proc_fill_cache:\n"
+                f"#endif"
+            )
+
+            text = text[:line_start] + pre_block + text[line_start:block_end] + post_block + text[block_end:]
+            p.write_text(text)
+            Path("fs/proc/base.c.rej").unlink(missing_ok=True)
+            print("Patched fs/proc/base.c proc_map_files_readdir block cleanly")
+        else:
+            print("Could not locate proc_fill_cache inside proc_map_files_readdir")
+    else:
+        print("Could not locate proc_map_files_readdir in fs/proc/base.c")
+else:
+    Path("fs/proc/base.c.rej").unlink(missing_ok=True)
+PY
+          fi
+
           REJ_FILES=$(find . -name "*.rej")
           if [ -n "$REJ_FILES" ]; then
             echo "=== REMAINING FAILED PATCH HUNKS (.rej) ==="
