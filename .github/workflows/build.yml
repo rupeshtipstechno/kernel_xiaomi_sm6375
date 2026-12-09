@@ -1,111 +1,106 @@
 name: Build Electrabyte 5.4 VEUX + SUSFS
+
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libssl-dev \
+            libelf-dev pahole python3 zip zstd clang lld llvm
+
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          path: kernel
 
-      - name: Install Dependencies
+      - name: Clone susfs4ksu
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison build-essential ccache curl flex libarchive-tools libelf-dev libssl-dev python3 wget zip zstd
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
 
-      - name: Download Neutron Clang
+      - name: Apply SUSFS 5.4 Files and Patch
         run: |
-          mkdir -p clang && cd clang
-          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
-
-      - name: Integrate KernelSU-Next & SUSFS 5.4
-        run: |
-          rm -rf KernelSU KernelSU-Next drivers/kernelsu
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev_susfs/kernel/setup.sh" | bash -s dev_susfs || \
-          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s next
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b kernel-5.4 ../susfs4ksu
-          cp ../susfs4ksu/kernel_patches/50_add_susfs_in_kernel-5.4.patch .
-          cp -r ../susfs4ksu/kernel_patches/fs/* fs/
-          cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
-          KSU_DIR=$( [ -d "KernelSU-Next" ] && echo "KernelSU-Next" || echo "KernelSU" )
-          if [ -f ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ]; then
-            cp ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch "$KSU_DIR/"
-            (cd "$KSU_DIR" && patch -p1 --forward < 10_enable_susfs_for_ksu.patch || true)
+          cd kernel
+          if [ -d ../susfs4ksu/kernel_patches/fs ]; then
+            cp -r ../susfs4ksu/kernel_patches/fs/* fs/
           fi
-          sed -i 's/^#ifdef CONFIG_KPROBES/#if defined(CONFIG_KPROBES) \&\& 0/g' $(find "$KSU_DIR" -name "*.c" -o -name "*.h")
-          patch -p1 --forward < 50_add_susfs_in_kernel-5.4.patch || true
+          if [ -d ../susfs4ksu/kernel_patches/include/linux ]; then
+            cp -r ../susfs4ksu/kernel_patches/include/linux/* include/linux/
+          fi
 
-      - name: Fix 5.4.302 SUSFS Rejects & Enable Branding
+          PATCH_54=$(find ../susfs4ksu/kernel_patches -maxdepth 1 -name "*50_add_susfs_in_kernel*.patch" | head -n 1)
+          if [ -n "$PATCH_54" ]; then
+            patch -p1 --forward < "$PATCH_54"
+          else
+            echo "ERROR: No 5.4 SUSFS kernel patch found in susfs4ksu/kernel_patches"
+            exit 1
+          fi
+
+          find . -name "*.rej" -o -name "*.orig" | tee /tmp/rej.txt
+          if [ -s /tmp/rej.txt ]; then
+            echo "ERROR: Unresolved patch rejects found:"
+            cat /tmp/rej.txt
+            exit 1
+          fi
+
+      - name: Configure and Verify CONFIG_KSU and CONFIG_KSU_SUSFS
         run: |
-          python3 - << 'PY'
-          with open("include/linux/mount.h", "r") as f:
-              mh = f.read()
-          if "susfs_mnt_id_backup" not in mh and "int mnt_flags;" in mh:
-              mh = mh.replace("int mnt_flags;", "int mnt_flags;\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tu64 susfs_mnt_id_backup;\n#endif", 1)
-              with open("include/linux/mount.h", "w") as f:
-                  f.write(mh)
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
 
-          with open("kernel/sys.c", "r") as f:
-              sc = f.read()
-          if "susfs_spoof_uname" not in sc and "override_release(" in sc:
-              sc = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n#include <linux/susfs.h>\n#endif\n" + sc
-              target = "if (copy_to_user(name, &tmp, sizeof(tmp)))"
-              hook = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif\n\t" + target
-              sc = sc.replace(target, hook, 1)
-              with open("kernel/sys.c", "w") as f:
-                  f.write(sc)
-          PY
+          # Auto-detect veux defconfig if present, otherwise fallback to veux_defconfig
+          if [ -f arch/arm64/configs/veux-perf_defconfig ]; then
+            DEFCONFIG="veux-perf_defconfig"
+          elif [ -f arch/arm64/configs/veux_defconfig ]; then
+            DEFCONFIG="veux_defconfig"
+          else
+            DEFCONFIG=$(ls arch/arm64/configs/*veux* 2>/dev/null | head -n 1 | xargs -r basename)
+            DEFCONFIG="${DEFCONFIG:-veux_defconfig}"
+          fi
 
-          DEFCONFIG_PATH=$(find arch/arm64/configs -name "*veux*defconfig" | head -n 1)
-          echo "-Electrabyte" > localversion
-          sed -i '/CONFIG_LOCALVERSION=/d' "$DEFCONFIG_PATH"
-          cat << 'EOF' >> "$DEFCONFIG_PATH"
-          CONFIG_LOCALVERSION="-Electrabyte"
-          CONFIG_LTO_NONE=y
-          CONFIG_LTO_CLANG_THIN=n
-          CONFIG_LTO_CLANG_FULL=n
-          CONFIG_KSU=y
-          CONFIG_KSU_SUSFS=y
-          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_PATH=y
-          CONFIG_KSU_SUSFS_SUS_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SUS_KSTAT=y
-          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
-          CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y
-          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
-          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
-          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
-          CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
-          EOF
+          echo "Using defconfig: $DEFCONFIG"
+          make O=out "$DEFCONFIG"
 
-      - name: Compile Kernel
+          scripts/config --file out/.config \
+            -e CONFIG_KSU \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_MOUNT \
+            -e CONFIG_KSU_SUSFS_SUS_KSTAT \
+            -e CONFIG_KSU_SUSFS_TRY_UMOUNT \
+            -e CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            -e CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+
+          make O=out olddefconfig
+
+          grep -E "^(CONFIG_KSU|CONFIG_KSU_SUSFS)=" out/.config || true
+          grep -q "^CONFIG_KSU=y$" out/.config || {
+            echo "FATAL: CONFIG_KSU is not set to =y in out/.config"
+            exit 1
+          }
+          grep -q "^CONFIG_KSU_SUSFS=y$" out/.config || {
+            echo "FATAL: CONFIG_KSU_SUSFS is not set to =y in out/.config"
+            exit 1
+          }
+
+      - name: Compile Kernel Image
         run: |
-          export PATH="$PWD/clang/bin:$PATH"
-          export KBUILD_BUILD_USER="Electrabyte"
-          export KBUILD_BUILD_HOST="ItsRupesh"
-          DEFCONFIG=$(find arch/arm64/configs -name "*veux*defconfig" | sed 's|arch/arm64/configs/||' | head -n 1)
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "$DEFCONFIG"
-          ./scripts/config --file out/.config -d LTO_CLANG_THIN -d LTO_CLANG_FULL -e LTO_NONE
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make -j$(nproc) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image.gz dtbs
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j$(nproc) O=out LLVM=1 Image.gz Image
 
-      - name: Package AnyKernel3
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git -b master ak3
-          cp out/arch/arm64/boot/Image.gz ak3/
-          find out/arch/arm64/boot/dts -name "*.dtb" -exec cat {} + > ak3/dtb || true
-          sed -i 's/kernel.string=.*/kernel.string=Electrabyte Kernel (@ItsRupesh) - SUSFS Edition/g' ak3/anykernel.sh
-          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
-          sed -i 's|block=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;|block=auto;|g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../Electrabyte-5.4.302-SUSFS-veux-A17.zip * -x .git README.md
-
-      - name: Upload Flashable Zip
+      - name: Upload Compiled Image Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Electrabyte-5.4.302-SUSFS-veux-A17
-          path: Electrabyte-5.4.302-SUSFS-veux-A17.zip
+          name: electrabyte-5.4-veux-susfs-image
+          path: |
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/arch/arm64/boot/Image.gz
